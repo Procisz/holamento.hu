@@ -188,6 +188,29 @@ window.addEventListener('resize', () => {
   centerTimer = setTimeout(() => centerActiveTab({ animate: false }), 150);
 });
 
+const CHUNK_RELOAD_KEY = 'holamento-chunk-reload';
+const CHUNK_RELOAD_WINDOW_MS = 60000;
+
+export function isChunkLoadError(err) {
+  return /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed/i.test(err?.message ?? '');
+}
+
+export function recoverFromStaleChunk() {
+  try {
+    const now = Date.now();
+    if (now - Number(sessionStorage.getItem(CHUNK_RELOAD_KEY)) < CHUNK_RELOAD_WINDOW_MS) return false;
+    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(now));
+  } catch {
+    return false;
+  }
+  location.reload();
+  return true;
+}
+
+window.addEventListener('vite:preloadError', (e) => {
+  if (recoverFromStaleChunk()) e.preventDefault();
+});
+
 export async function renderActive() {
   const id = state.activeTab;
   const model = state.model;
@@ -200,6 +223,7 @@ export async function renderActive() {
     entry.mod.render(model, mount);
     state.renderedTabs.add(id);
   } catch (err) {
+    if (isChunkLoadError(err) && recoverFromStaleChunk()) return;
     console.error(`Panel render failed (${id}):`, err);
     mount.innerHTML = `<div class="card"><div class="card-body">
       <p class="error-text">${esc(t('common.renderError', { msg: err.message }))}</p></div></div>`;

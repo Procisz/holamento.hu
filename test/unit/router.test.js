@@ -1,5 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { activate, buildNav, initialTab, registerPanel, renderActive } from '../../src/app/router.js';
+import {
+	activate,
+	buildNav,
+	initialTab,
+	isChunkLoadError,
+	recoverFromStaleChunk,
+	registerPanel,
+	renderActive,
+} from '../../src/app/router.js';
 import { state } from '../../src/app/state.js';
 import { flush } from '../helpers.js';
 
@@ -279,5 +287,198 @@ describe('keyboard navigation', () => {
 		activate('beta');
 		press('a');
 		expect(state.activeTab).toBe('beta');
+	});
+});
+
+describe('isChunkLoadError', () => {
+	it.each([
+		'Failed to fetch dynamically imported module: https://holamento.hu/assets/trendek-BuQH4rF1.js',
+		'error loading dynamically imported module: https://holamento.hu/assets/trendek-BuQH4rF1.js',
+		'Importing a module script failed.',
+	])('should recognize the browser message "%s"', (message) => {
+		expect(isChunkLoadError(new TypeError(message))).toBe(true);
+	});
+
+	it('should match the message regardless of letter case', () => {
+		expect(isChunkLoadError(new TypeError('failed to fetch DYNAMICALLY imported module: x'))).toBe(true);
+	});
+
+	it('should ignore a generic error', () => {
+		expect(isChunkLoadError(new Error('offline'))).toBe(false);
+	});
+
+	it('should ignore a failed fetch that is not a module import', () => {
+		expect(isChunkLoadError(new TypeError('Failed to fetch'))).toBe(false);
+	});
+
+	it('should ignore a missing error and an object without a message', () => {
+		expect(isChunkLoadError(null)).toBe(false);
+		expect(isChunkLoadError(undefined)).toBe(false);
+		expect(isChunkLoadError({})).toBe(false);
+	});
+});
+
+describe('stale chunk recovery', () => {
+	const KEY = 'holamento-chunk-reload';
+	const NOW = Date.parse('2026-12-15T10:00:00Z');
+	const CHUNK_URL = 'https://holamento.hu/assets/trendek-BuQH4rF1.js';
+	const chunkError = () => new TypeError(`Failed to fetch dynamically imported module: ${CHUNK_URL}`);
+
+	let reload;
+
+	beforeEach(() => {
+		sessionStorage.clear();
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.setSystemTime(NOW);
+		reload = vi.fn();
+		vi.stubGlobal('location', { hash: '', reload });
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+	});
+
+	function setUpPanels(load) {
+		document.body.innerHTML = '<nav id="tab-nav"></nav><main id="app-main"></main>';
+		registerPanel('alpha', 'tab.alpha', 'i-info', load);
+		registerPanel('beta', 'tab.beta', 'i-info', () => ({ render: () => {} }));
+		registerPanel('gamma', 'tab.gamma', 'i-info', () => ({ render: () => {} }));
+		buildNav();
+	}
+
+	const errorCard = () => document.querySelector('#panel-alpha .error-text');
+
+	it('should reload once when a lazy panel chunk is missing', async () => {
+		setUpPanels(() => Promise.reject(chunkError()));
+		activate('alpha');
+		await flush();
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect(sessionStorage.getItem(KEY)).toBe(String(NOW));
+		expect(errorCard()).toBeNull();
+		expect(state.renderedTabs.has('alpha')).toBe(false);
+	});
+
+	it('should show the error card without reloading again within 60 s of the last reload', async () => {
+		sessionStorage.setItem(KEY, String(NOW - 1000));
+		setUpPanels(() => Promise.reject(chunkError()));
+		activate('alpha');
+		await flush();
+		expect(reload).not.toHaveBeenCalled();
+		expect(errorCard().textContent).toContain('Failed to fetch dynamically imported module');
+		expect(sessionStorage.getItem(KEY)).toBe(String(NOW - 1000));
+	});
+
+	it('should reload again when the last reload was more than 60 s ago', async () => {
+		sessionStorage.setItem(KEY, String(NOW - 61000));
+		setUpPanels(() => Promise.reject(chunkError()));
+		activate('alpha');
+		await flush();
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect(sessionStorage.getItem(KEY)).toBe(String(NOW));
+	});
+
+	it('should reload when the last reload was exactly 60 s ago', async () => {
+		sessionStorage.setItem(KEY, String(NOW - 60000));
+		setUpPanels(() => Promise.reject(chunkError()));
+		activate('alpha');
+		await flush();
+		expect(reload).toHaveBeenCalledTimes(1);
+	});
+
+	it('should import the panel again on a later activation after a blocked reload', async () => {
+		const render = vi.fn((model, mount) => {
+			mount.innerHTML = '<div class="card"></div>';
+		});
+		let attempt = 0;
+		sessionStorage.setItem(KEY, String(NOW - 1000));
+		setUpPanels(() => {
+			attempt += 1;
+			return attempt === 1 ? Promise.reject(chunkError()) : Promise.resolve({ render });
+		});
+		activate('alpha');
+		await flush();
+		activate('beta');
+		await flush();
+		activate('alpha');
+		await flush();
+		expect(attempt).toBe(2);
+		expect(render).toHaveBeenCalledTimes(1);
+		expect(errorCard()).toBeNull();
+		expect(state.renderedTabs.has('alpha')).toBe(true);
+		expect(reload).not.toHaveBeenCalled();
+	});
+
+	it('should show the error card without reloading when a module request fails for another reason', async () => {
+		setUpPanels(() => Promise.reject(new Error('offline')));
+		activate('alpha');
+		await flush();
+		expect(reload).not.toHaveBeenCalled();
+		expect(sessionStorage.getItem(KEY)).toBeNull();
+		expect(errorCard().textContent).toContain('offline');
+	});
+
+	it('should show the error card without reloading when rendering throws', async () => {
+		setUpPanels(() => ({
+			render: () => {
+				throw new Error('boom');
+			},
+		}));
+		activate('alpha');
+		await flush();
+		expect(reload).not.toHaveBeenCalled();
+		expect(sessionStorage.getItem(KEY)).toBeNull();
+		expect(errorCard().textContent).toContain('boom');
+	});
+
+	it('should return true and reload when no reload happened yet', () => {
+		expect(recoverFromStaleChunk()).toBe(true);
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect(sessionStorage.getItem(KEY)).toBe(String(NOW));
+	});
+
+	it('should return false and keep the marker when a reload happened within 60 s', () => {
+		sessionStorage.setItem(KEY, String(NOW - 59999));
+		expect(recoverFromStaleChunk()).toBe(false);
+		expect(reload).not.toHaveBeenCalled();
+		expect(sessionStorage.getItem(KEY)).toBe(String(NOW - 59999));
+	});
+
+	it('should return false and not reload when reading the marker throws', () => {
+		vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+			throw new DOMException('Storage is disabled', 'SecurityError');
+		});
+		expect(recoverFromStaleChunk()).toBe(false);
+		expect(reload).not.toHaveBeenCalled();
+	});
+
+	it('should show the error card without a reload loop when reading the marker throws', async () => {
+		vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+			throw new DOMException('Storage is disabled', 'SecurityError');
+		});
+		setUpPanels(() => Promise.reject(chunkError()));
+		activate('alpha');
+		await flush();
+		expect(reload).not.toHaveBeenCalled();
+		expect(errorCard().textContent).toContain('Failed to fetch dynamically imported module');
+	});
+
+	it('should return false and not reload when writing the marker throws', () => {
+		vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+			throw new DOMException('Quota exceeded', 'QuotaExceededError');
+		});
+		expect(recoverFromStaleChunk()).toBe(false);
+		expect(reload).not.toHaveBeenCalled();
+	});
+
+	it('should reload once on a vite:preloadError event and prevent Vite from rethrowing it', () => {
+		const event = new Event('vite:preloadError', { cancelable: true });
+		window.dispatchEvent(event);
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect(event.defaultPrevented).toBe(true);
+	});
+
+	it('should let a second vite:preloadError within 60 s through without reloading', () => {
+		window.dispatchEvent(new Event('vite:preloadError', { cancelable: true }));
+		const second = new Event('vite:preloadError', { cancelable: true });
+		window.dispatchEvent(second);
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect(second.defaultPrevented).toBe(false);
 	});
 });
